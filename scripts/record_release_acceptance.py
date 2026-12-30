@@ -62,6 +62,23 @@ def _run(args) -> dict:
         return {"ok": False, "items": [], "error": {"code": "UNREADABLE"}}
 
 
+def _fresh_result(row, digest: str) -> bool:
+    """Match the per-row acceptance rules in check_release_acceptance.validate."""
+    if not isinstance(row, dict):
+        return False
+    stamp = row.get("at")
+    if not isinstance(stamp, str):
+        return False
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return (row.get("source_sha256") == digest and row.get("method") == "real-cli"
+            and row.get("passed") is True and type(row.get("item_count")) is int
+            and row["item_count"] > 0 and bool(row.get("backend")) and bool(row.get("os"))
+            and 0 <= age < 7 * 86400)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", nargs="*", default=None, help="channels to (re)check; others keep their rows")
@@ -78,12 +95,18 @@ def main() -> int:
         old = json.loads(out_path.read_text("utf-8"))
     except (OSError, ValueError):
         old = {}
-    kept = [r for r in old.get("results", []) if r.get("source_sha256") == digest]
-    channels = [c for c in unified_channels() if ns.only is None or c.name in ns.only]
+    if not isinstance(old, dict):
+        old = {}
+    all_channels = unified_channels()
+    required = {(c.name, a.name) for c in all_channels for a in c.actions}
+    channels = [c for c in all_channels if ns.only is None or c.name in ns.only]
     names = {c.name for c in channels}
-    rows = [r for r in kept if r.get("channel") not in names]
-    pending = [p for p in old.get("pending", []) if p.get("channel") not in names
-               and old.get("source_sha256") == digest]
+    kept = old.get("results") if isinstance(old.get("results"), list) else []
+    rows = [r for r in kept if _fresh_result(r, digest)
+            and r.get("channel") not in names and (r.get("channel"), r.get("action")) in required]
+    old_pending = old.get("pending") if isinstance(old.get("pending"), list) else []
+    pending = [p for p in old_pending if isinstance(p, dict) and p.get("channel") not in names
+               and (p.get("channel"), p.get("action")) in required and old.get("source_sha256") == digest]
     data = state.load()
     for ch in channels:
         if not manage.is_added(ch, data):
@@ -120,12 +143,20 @@ def main() -> int:
             if not passed:
                 pending.append({"channel": ch.name, "action": action.name, "reason": code})
             print(f"{ch.name}/{action.name}: {'ok' if passed else code} ({len(items)} items)")
-    required = {(c.name, a.name) for c in unified_channels() for a in c.actions}
-    passed_keys = {(r["channel"], r["action"]) for r in rows if r.get("passed")}
-    waived = old.get("waived") or []  # maintainer decisions survive re-recording
-    waived_keys = {(w.get("channel"), w.get("action")) for w in waived}
-    pending = [p for p in pending if (p["channel"], p["action"]) not in passed_keys | waived_keys]
-    record = {"source_sha256": digest, "release_ready": not pending and required <= passed_keys | waived_keys,
+    passed_keys = {(r["channel"], r["action"]) for r in rows if _fresh_result(r, digest)}
+    raw_waived = old.get("waived") if isinstance(old.get("waived"), list) else []
+    waived = [w for w in raw_waived if isinstance(w, dict)  # valid maintainer decisions survive re-recording
+              and (w.get("channel"), w.get("action")) in required
+              and str(w.get("reason") or "").strip()]
+    waived_keys = {(w["channel"], w["action"]) for w in waived}
+    missing = sorted(required - passed_keys - waived_keys)
+    by_key = {(p["channel"], p["action"]): p for p in pending if (p["channel"], p["action"]) in missing}
+    for channel_name, action_name in missing:
+        by_key.setdefault((channel_name, action_name), {
+            "channel": channel_name, "action": action_name,
+            "reason": f"stale or missing acceptance on this source; recheck with --only {channel_name}"})
+    pending = [by_key[key] for key in missing]
+    record = {"source_sha256": digest, "release_ready": not missing,
               "pending": pending, "waived": waived,
               "results": sorted(rows, key=lambda r: (r["channel"], r["action"]))}
     out_path.parent.mkdir(parents=True, exist_ok=True)
